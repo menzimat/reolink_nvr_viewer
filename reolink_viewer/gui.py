@@ -25,11 +25,13 @@ class CameraPane:
             width=int(self.saved.get("width", app.pane_min_width)),
             height=int(self.saved.get("height", app.pane_min_height))
         )
+        self.frame.bind("<Button-1>", lambda _event, key=self.key: app.select_pane(key))
         self.title = ttk.Frame(self.frame)
         self.title.pack(fill="x")
         name = f"{app.channel_label(channel)} ({stream_type})"
         self.name_label = ttk.Label(self.title, text=name, font=("", 10, "bold"))
         self.name_label.pack(side="left", padx=4)
+        self.name_label.bind("<Button-1>", lambda _event, key=self.key: app.select_pane(key))
         self.channel_choices = {
             f"{item['rtsp_channel']:02d} - {app.channel_label(item)}": item["index"]
             for item in app.channels if self.stream_type in app.channel_streams(item)
@@ -44,6 +46,7 @@ class CameraPane:
         self.channel_menu.bind("<<ComboboxSelected>>", self._select_channel)
         self.status_label = ttk.Label(self.title, text="Starting")
         self.status_label.pack(side="left", padx=8)
+        self.status_label.bind("<Button-1>", lambda _event, key=self.key: app.select_pane(key))
         self.spotlight_button = ttk.Button(
             self.title, text="Spotlight OFF", command=self.toggle_spotlight
         )
@@ -57,6 +60,7 @@ class CameraPane:
             self.talk_button.bind("<Leave>", self.talk_stop)
         self.image_label = ttk.Label(self.frame, anchor="center", text="Connecting…")
         self.image_label.pack(fill="both", expand=True)
+        self.image_label.bind("<Button-1>", lambda _event, key=self.key: app.select_pane(key))
         self.stream = CameraStream(
             channel, app.host, app.rtsp_port, app.username, app.password,
             stream=stream_type,
@@ -104,6 +108,7 @@ class CameraPane:
         )
         self.stream.start()
         threading.Thread(target=self._load_spotlight_state, daemon=True).start()
+        self.app._update_ptz_controls()
 
     def place(self, row, column):
         self.frame.grid(row=row, column=column, sticky="nsew", padx=3, pady=3)
@@ -212,6 +217,8 @@ class ViewerApp(tk.Tk):
         self.channel_config = {
             int(number): value for number, value in gui.get("channels", {}).items()
         }
+        self._ptz_timer = None
+        self._ptz_lock = threading.Lock()
         self.dark_mode = bool(gui.get("dark_mode", False))
         self._configure_theme()
         self.pane_min_width = gui.get("pane_min_width", 240)
@@ -274,7 +281,19 @@ class ViewerApp(tk.Tk):
         self.display_order = [k for k in saved_order if k in self.visible]
         self.display_order.extend(k for k in default_visible
                                   if k in self.visible and k not in self.display_order)
+        ptz_channel = next((channel for channel in self.channels
+                            if self.channel_has_ptz(channel)), None)
+        self.selected_pane_key = None
+        if ptz_channel is not None:
+            ptz_streams = self.channel_streams(ptz_channel)
+            ptz_key = self.pane_key(ptz_channel["index"],
+                                    "main" if "main" in ptz_streams else ptz_streams[0])
+            if ptz_key not in self.visible:
+                self.visible.add(ptz_key)
+                self.display_order.append(ptz_key)
+            self.selected_pane_key = ptz_key
         self._build_menu()
+        self._build_ptz_toolbar()
         # Nested Panedwindows provide real draggable splitters: horizontal
         # splitters within each row and vertical splitters between rows.
         self.video_area = ttk.Panedwindow(self, orient=tk.VERTICAL)
@@ -283,6 +302,7 @@ class ViewerApp(tk.Tk):
         self.status = ttk.Label(self, text=f"Found {len(self.channels)} available NVR channels")
         self.status.pack(fill="x", side="bottom")
         self._rebuild_panes()
+        self._update_ptz_controls()
         self.after(100, self._refresh)
 
     def _configure_theme(self):
@@ -377,6 +397,90 @@ class ViewerApp(tk.Tk):
                 f"{channel['rtsp_channel']}; choose rtsp, rtmp, http, https, or onvif."
             )
         return protocol
+
+    def channel_has_ptz(self, channel):
+        setting = self.channel_config.get(channel["rtsp_channel"], {})
+        return bool(setting.get("ptz", False)) if isinstance(setting, dict) else False
+
+    def _build_ptz_toolbar(self):
+        """Create one compact PTZ pad above the camera pane area."""
+        toolbar = ttk.Frame(self, padding=(4, 2))
+        toolbar.pack(fill="x", side="top")
+        ttk.Label(toolbar, text="PTZ").pack(side="left", padx=(0, 5))
+        self.ptz_selected_label = ttk.Label(toolbar, text="No PTZ camera selected", width=24)
+        self.ptz_selected_label.pack(side="left", padx=(0, 5))
+        self.ptz_buttons = {}
+        for operation, label in (("Left", "◀"), ("Up", "▲"),
+                                 ("Down", "▼"), ("Right", "▶")):
+            button = ttk.Button(
+                toolbar, text=label, width=3,
+                command=lambda op=operation: self._start_ptz_move(op)
+            )
+            button.pack(side="left", padx=1)
+            self.ptz_buttons[operation] = button
+        self.ptz_stop_button = ttk.Button(
+            toolbar, text="Stop", width=5, command=self._stop_ptz
+        )
+        self.ptz_stop_button.pack(side="left", padx=(3, 0))
+
+    def select_pane(self, key):
+        if key not in self.panes:
+            return
+        self.selected_pane_key = key
+        self._update_ptz_controls()
+
+    def _update_ptz_controls(self):
+        pane = self.panes.get(self.selected_pane_key)
+        if pane is None and self.panes:
+            replacement = next((key for key, item in self.panes.items()
+                                if self.channel_has_ptz(item.channel)), next(iter(self.panes)))
+            self.selected_pane_key = replacement
+            pane = self.panes[replacement]
+        capable = pane is not None and self.channel_has_ptz(pane.channel)
+        for item in self.panes.values():
+            item.frame.configure(relief="solid" if item is pane else "groove")
+        if pane is not None:
+            self.ptz_selected_label.config(
+                text=f"{self.channel_label(pane.channel)} ({pane.stream_type})"
+            )
+        else:
+            self.ptz_selected_label.config(text="No PTZ camera selected")
+        for button in self.ptz_buttons.values():
+            button.state(["!disabled"] if capable else ["disabled"])
+        self.ptz_stop_button.state(["!disabled"] if capable else ["disabled"])
+
+    def _start_ptz_move(self, operation):
+        pane = self.panes.get(self.selected_pane_key)
+        if pane is None or not self.channel_has_ptz(pane.channel):
+            return
+        if self._ptz_timer is not None:
+            self.after_cancel(self._ptz_timer)
+        channel_index = pane.channel["index"]
+        self._run_ptz(channel_index, operation)
+        self._ptz_timer = self.after(500, lambda: self._stop_ptz(channel_index))
+
+    def _stop_ptz(self, channel_index=None):
+        if self._ptz_timer is not None:
+            self.after_cancel(self._ptz_timer)
+            self._ptz_timer = None
+        if channel_index is None:
+            pane = self.panes.get(self.selected_pane_key)
+            if pane is None or not self.channel_has_ptz(pane.channel):
+                return
+            channel_index = pane.channel["index"]
+        self._run_ptz(channel_index, "Stop")
+
+    def _run_ptz(self, channel_index, operation):
+        def work():
+            try:
+                with self._ptz_lock:
+                    self.api.ptz_control(channel_index, operation, speed=16)
+            except Exception as exc:
+                self.after(0, lambda error=exc: self._ptz_failed(error))
+        threading.Thread(target=work, name=f"PTZ-{operation}", daemon=True).start()
+
+    def _ptz_failed(self, exc):
+        messagebox.showerror("Pan/Tilt error", str(exc))
 
     def channel_choice_label(self, channel):
         return f"{channel['rtsp_channel']:02d} - {self.channel_label(channel)}"
@@ -479,6 +583,7 @@ class ViewerApp(tk.Tk):
                 except tk.TclError:
                     pass
         self.after(250, restore_sashes)
+        self._update_ptz_controls()
 
     def toggle_channel(self, index):
         keys = [self.pane_key(index, s) for s in self.channel_streams(self.channel_by_index(index))]
@@ -527,6 +632,7 @@ class ViewerApp(tk.Tk):
             if var is not None:
                 var.set(any(self.pane_key(index, s) in self.visible
                             for s in self.channel_streams(self.channel_by_index(index))))
+        self._update_ptz_controls()
 
     def show_all(self):
         self.display_order = [self.pane_key(i, s) for i, s in self.stream_specs]
@@ -588,6 +694,16 @@ class ViewerApp(tk.Tk):
         self.status.config(text="Layout saved")
 
     def on_close(self):
+        if self._ptz_timer is not None:
+            self.after_cancel(self._ptz_timer)
+            self._ptz_timer = None
+        pane = self.panes.get(self.selected_pane_key)
+        if pane is not None and self.channel_has_ptz(pane.channel):
+            try:
+                with self._ptz_lock:
+                    self.api.ptz_control(pane.channel["index"], "Stop", speed=16)
+            except Exception:
+                pass
         self.save_layout()
         for pane in list(self.panes.values()):
             pane.close()

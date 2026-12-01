@@ -121,3 +121,16 @@ class ReolinkAPI:
         # Some NVR firmware returns stale GetWhiteLed settings immediately
         # after a successful update, despite applying the change to the light.
         return bool(enabled)
+
+    def ptz_control(self, channel_index, operation, speed=16):
+        """Run one Reolink PTZ operation on a zero-based NVR channel."""
+        self._ensure_login()
+        payload = [{
+            "cmd": "PtzCtrl", "action": 0,
+            "param": {
+                "channel": int(channel_index),
+                "op": str(operation),
+                "speed": int(speed),
+            },
+        }]
+        return self._post("PtzCtrl", payload)

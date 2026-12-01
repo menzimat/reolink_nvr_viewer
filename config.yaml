@@ -52,6 +52,7 @@ gui:
       streams: [sub]
     "9":
       protocol: rtmp
+      ptz: true
       streams: [main, sub]  # telephoto and wide angle both use RTMP stream 1
 
 audio:
