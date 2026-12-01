@@ -293,7 +293,6 @@ class ViewerApp(tk.Tk):
                 self.display_order.append(ptz_key)
             self.selected_pane_key = ptz_key
         self._build_menu()
-        self._build_ptz_toolbar()
         # Nested Panedwindows provide real draggable splitters: horizontal
         # splitters within each row and vertical splitters between rows.
         self.video_area = ttk.Panedwindow(self, orient=tk.VERTICAL)
@@ -402,10 +401,8 @@ class ViewerApp(tk.Tk):
         setting = self.channel_config.get(channel["rtsp_channel"], {})
         return bool(setting.get("ptz", False)) if isinstance(setting, dict) else False
 
-    def _build_ptz_toolbar(self):
-        """Create one compact PTZ pad above the camera pane area."""
-        toolbar = ttk.Frame(self, padding=(4, 2))
-        toolbar.pack(fill="x", side="top")
+    def _build_ptz_toolbar(self, toolbar):
+        """Add one compact PTZ pad alongside the menus in the app header."""
         ttk.Label(toolbar, text="PTZ").pack(side="left", padx=(0, 5))
         self.ptz_selected_label = ttk.Label(toolbar, text="No PTZ camera selected", width=24)
         self.ptz_selected_label.pack(side="left", padx=(0, 5))
@@ -487,8 +484,9 @@ class ViewerApp(tk.Tk):
 
     def _build_menu(self):
         menu_options = getattr(self, "_menu_colors", {})
-        bar = tk.Menu(self, **menu_options)
-        channels_menu = tk.Menu(bar, tearoff=False, **menu_options)
+        bar = ttk.Frame(self, padding=(4, 2))
+        bar.pack(fill="x", side="top")
+        channels_menu = tk.Menu(self, tearoff=False, **menu_options)
         channels_menu.add_command(label="Show All", command=self.show_all)
         channels_menu.add_command(label="Show Online", command=self.show_online)
         channels_menu.add_separator()
@@ -502,16 +500,20 @@ class ViewerApp(tk.Tk):
                 variable=var,
                 command=lambda c=channel: self.toggle_channel(c["index"])
             )
-        bar.add_cascade(label="Channels", menu=channels_menu)
-        layout_menu = tk.Menu(bar, tearoff=False, **menu_options)
+        ttk.Menubutton(bar, text="Channels", menu=channels_menu).pack(
+            side="left", padx=(0, 4)
+        )
+        layout_menu = tk.Menu(self, tearoff=False, **menu_options)
         for count in (1, 2, 3, 4):
             layout_menu.add_command(
                 label=f"{count} column(s)",
                 command=lambda n=count: self.set_columns(n)
             )
         layout_menu.add_command(label="Save Layout Now", command=self.save_layout)
-        bar.add_cascade(label="Layout", menu=layout_menu)
-        self.config(menu=bar)
+        ttk.Menubutton(bar, text="Layout", menu=layout_menu).pack(
+            side="left", padx=(0, 8)
+        )
+        self._build_ptz_toolbar(bar)
 
     def _rebuild_panes(self):
         for pane in list(self.panes.values()):
