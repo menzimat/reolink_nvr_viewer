@@ -51,7 +51,8 @@ gui:
     "8":
       streams: [sub]
     "9":
-      streams: [sub]
+      protocol: rtmp
+      streams: [main, sub]  # telephoto and wide angle both use RTMP stream 1
 
 audio:
   # Two-way talk uses Reolink's proprietary Baichuan talkback protocol,

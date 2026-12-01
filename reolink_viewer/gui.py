@@ -60,6 +60,7 @@ class CameraPane:
         self.stream = CameraStream(
             channel, app.host, app.rtsp_port, app.username, app.password,
             stream=stream_type,
+            protocol=app.channel_protocol(channel),
             reconnect_seconds=app.video_cfg.get("reconnect_seconds", 3),
             open_timeout=app.video_cfg.get("open_timeout_seconds", 8),
             max_fps=app.video_cfg.get("max_fps", 15)
@@ -96,6 +97,7 @@ class CameraPane:
             channel, self.app.host, self.app.rtsp_port,
             self.app.username, self.app.password,
             stream=self.stream_type,
+            protocol=self.app.channel_protocol(channel),
             reconnect_seconds=self.app.video_cfg.get("reconnect_seconds", 3),
             open_timeout=self.app.video_cfg.get("open_timeout_seconds", 8),
             max_fps=self.app.video_cfg.get("max_fps", 15)
@@ -364,6 +366,17 @@ class ViewerApp(tk.Tk):
         streams = setting.get("streams") if isinstance(setting, dict) else None
         streams = streams or [self.video_cfg.get("stream", "sub")]
         return list(dict.fromkeys(s for s in streams if s in ("main", "sub"))) or ["sub"]
+
+    def channel_protocol(self, channel):
+        setting = self.channel_config.get(channel["rtsp_channel"], {})
+        protocol = setting.get("protocol", "rtsp") if isinstance(setting, dict) else "rtsp"
+        protocol = str(protocol).lower()
+        if protocol not in {"rtsp", "rtmp", "http", "https", "onvif"}:
+            raise ValueError(
+                f"Invalid protocol {protocol!r} for channel "
+                f"{channel['rtsp_channel']}; choose rtsp, rtmp, http, https, or onvif."
+            )
+        return protocol
 
     def channel_choice_label(self, channel):
         return f"{channel['rtsp_channel']:02d} - {self.channel_label(channel)}"

@@ -33,9 +33,12 @@ gui:
   # Excluded channels are not offered in the menu and never open RTSP streams.
   excluded_channels: []
   # Add or select stream panes per channel. Omitted channels use video.stream.
+  # protocol is optional (rtsp, rtmp, http, https, or onvif); default: rtsp.
   channels:
-    # "9":
-    #   streams: [main, sub]
+    # Reolink multi-lens channel 9: main selects telephoto, sub selects wide.
+    "9":
+      protocol: rtmp
+      streams: [main, sub]
   # Optional channel display names keyed by 1-based NVR channel number.
   channel_names:
     "1": "Front"

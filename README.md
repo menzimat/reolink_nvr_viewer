@@ -60,6 +60,10 @@ Edit `config.yaml`:
 - `gui.channels`: optional per-channel `streams` list, keyed by 1-based NVR
   channel number. For example, `"9": {streams: [main, sub]}` opens both RTSP
   streams as separate panes. Channels without an entry use `video.stream`.
+- Each `gui.channels` entry may also set `protocol` to `rtsp`, `rtmp`, `http`,
+  `https`, or `onvif`; omitted values default to `rtsp`. For the Reolink
+  multi-lens camera on channel 9, set `protocol: rtmp` and `streams: [main,
+  sub]`: `main` selects its telephoto feed and `sub` its wide angle feed.
 - `gui.dark_mode`: set to `true` to use the dark application color scheme.
 
 The NVR password is not stored in YAML. On launch, `keepassxc-cli` retrieves

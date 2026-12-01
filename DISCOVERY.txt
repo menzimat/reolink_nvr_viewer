@@ -1,0 +1,462 @@
+cd /home/larry/Projects/python/reolink_nvr_viewer
+source source .venv/bin/activate
+pip install WSDiscovery
+pip install onvif-zeep
+wsdiscover
+#
+# Sees PTZ FEED
+#
+ffplay -hide_banner -loglevel debug   -rw_timeout 15000000   -i 'rtmp://192.168.1.152/bcs/channel8_telephoto_sub.bcs?channel=8&stream=0&user=admin&password=P@$5w)rd'  
+#
+# Regular statuc feed
+#
+ffplay -hide_banner -loglevel debug   -rw_timeout 15000000   -i 'rtmp://192.168.1.152/bcs/channel8_sub.bcs?channel=8&stream=1&user=admin&password=P@$5w)rd'
+#
+# RTSP Preview cahnnels
+#
+ffplay -rtsp_transport tcp  'rtsp://admin:P@$5w)rd@192.168.1.152:554/Preview_09_main'
+#
+nc -vz 192.168.1.152 8000
+#
+curl -v http://192.168.1.152:8000/onvif/device_service
+#
+ffprobe -v error \
+  -show_streams \
+  -of json \
+  "rtsp://192.168.1.152:554/Preview_09_main"
+#
+read -rsp "NVR password: " NVR_PASS
+echo
+
+ffmpeg -hide_banner -loglevel error \
+  -rw_timeout 15000000 \
+  -i "rtmp://192.168.1.152/bcs/channel8_sub.bcs?channel=8&stream=1&user=admin&password=${NVR_PASS}" \
+  -frames:v 1 -q:v 2 /tmp/reolink_normal.jpg -y
+
+ffmpeg -hide_banner -loglevel error \
+  -rw_timeout 15000000 \
+  -i "rtmp://192.168.1.152/bcs/channel8_telephoto_sub.bcs?channel=8&stream=1&user=admin&password=${NVR_PASS}" \
+  -frames:v 1 -q:v 2 /tmp/reolink_telephoto.jpg -y
+
+unset NVR_PASS
+#
+read -rsp "NVR password: " NVR_PASS
+echo
+
+ffmpeg -hide_banner -loglevel error \
+  -rw_timeout 15000000 \
+  -i "rtmp://192.168.1.152/bcs/channel8_main.bcs?channel=8&stream=1&user=admin&password=${NVR_PASS}" \
+  -frames:v 1 -q:v 2 /tmp/reolink_normal.jpg -y
+
+ffmpeg -hide_banner -loglevel error \
+  -rw_timeout 15000000 \
+  -i "rtmp://192.168.1.152/bcs/channel8_telephoto_main.bcs?channel=8&stream=1&user=admin&password=${NVR_PASS}" \
+  -frames:v 1 -q:v 2 /tmp/reolink_telephoto.jpg -y
+
+unset NVR_PASS
+#
+#
+#
+
+from wsdiscovery.discovery import ThreadedWSDiscovery as WSDiscovery
+from wsdiscovery import QName
+
+TYPES = [
+    QName(
+        "http://www.onvif.org/ver10/network/wsdl",
+        "NetworkVideoTransmitter"
+    ),
+    QName(
+        "http://www.onvif.org/ver10/device/wsdl",
+        "Device"
+    ),
+]
+
+wsd = WSDiscovery()
+
+try:
+    wsd.start()
+
+    print("Searching for ONVIF devices...")
+
+    # First try without a type restriction
+    services = wsd.searchServices()
+
+    print(f"\nUnfiltered results: {len(services)}")
+
+    # Then try the two recognized ONVIF types
+    for device_type in TYPES:
+        print(f"\nSearching for: {device_type}")
+
+        found = wsd.searchServices(types=[device_type])
+
+        print(f"Found: {len(found)}")
+
+        services.extend(found)
+
+    # Display results
+    seen = set()
+
+    for service in services:
+        addresses = service.getXAddrs() or []
+
+        for address in addresses:
+            if address in seen:
+                continue
+
+            seen.add(address)
+
+            print("\n---------------------------")
+            print("ONVIF Service:", address)
+            print("Types:", service.getTypes())
+            print("Scopes:", service.getScopes())
+
+    print(f"\nUnique ONVIF services: {len(seen)}")
+
+finally:
+    wsd.stop()
+
+#
+#
+#
+
+from onvif import ONVIFCamera
+from getpass import getpass
+
+IP = "192.168.1.152"
+PORT = 8000
+
+username = input("NVR username: ")
+password = getpass("NVR password: ")
+
+try:
+    camera = ONVIFCamera(
+        IP, PORT, username, password
+    )
+
+    # Device information
+    device = camera.create_devicemgmt_service()
+
+    info = device.GetDeviceInformation()
+
+    print("\n=== DEVICE INFORMATION ===")
+    print("Manufacturer:", info.Manufacturer)
+    print("Model:", info.Model)
+    print("Firmware:", info.FirmwareVersion)
+    print("Serial:", info.SerialNumber)
+    print("Hardware:", info.HardwareId)
+
+    # Capabilities
+    print("\n=== CAPABILITIES ===")
+
+    capabilities = device.GetCapabilities(
+        {"Category": "All"}
+    )
+
+    print(capabilities)
+
+    # Media profiles
+    media = camera.create_media_service()
+
+    profiles = media.GetProfiles()
+
+    print("\n=== MEDIA PROFILES ===")
+
+    for profile in profiles:
+        print("\nName:", profile.Name)
+        print("Token:", profile.token)
+
+        if profile.VideoSourceConfiguration:
+            print(
+                "Video source token:",
+                profile.VideoSourceConfiguration.SourceToken
+            )
+
+        if profile.PTZConfiguration:
+            print(
+                "PTZ configuration:",
+                profile.PTZConfiguration.Name
+            )
+        else:
+            print("PTZ configuration: None")
+
+except Exception as exc:
+    print("\nONVIF ERROR:", repr(exc))
+#
+#
+#
+reolink_channel_probe.py:
+
+#!/usr/bin/env python3
+
+"""
+Read-only Reolink NVR API probe.
+
+Examines channel 9 (API channel index 8) for:
+- Channel/device identifiers
+- Camera model and type information
+- Main/substream encoding configuration
+- RTSP URL information, if supported
+- PTZ and zoom/focus capabilities
+- Additional channel-specific API information
+
+Does not change camera or NVR settings.
+"""
+
+import json
+import getpass
+import sys
+from pathlib import Path
+from urllib.parse import urlparse
+
+import requests
+from requests.exceptions import RequestException
+
+
+NVR_HOST = "192.168.1.152"
+NVR_HTTP_PORT = 80
+
+CHANNEL = 8             # Reolink API channels are zero-based
+RTSP_CHANNEL = CHANNEL + 1
+
+OUTPUT_FILE = Path("reolink_channel9_api_results.json")
+
+TIMEOUT = 15
+
+
+class ReolinkAPI:
+
+    def __init__(self, host, port, username, password):
+        self.host = host
+        self.port = port
+        self.username = username
+        self.password = password
+        self.session = requests.Session()
+        self.token = None
+        self.api_url = None
+
+    
+    def login(self):
+        """Connect explicitly over HTTP, then try HTTPS if necessary."""
+
+        endpoints = [
+            f"http://{self.host}:80/cgi-bin/api.cgi",
+            f"https://{self.host}:443/cgi-bin/api.cgi",
+        ]
+
+        payload = [{
+            "cmd": "Login",
+            "action": 0,
+            "param": {
+                "User": {
+                    "userName": self.username,
+                    "password": self.password,
+                }
+            },
+        }]
+
+        for url in endpoints:
+            print(f"\nTrying endpoint: {url}")
+
+            try:
+                response = self.session.post(
+                    url,
+                    params={"cmd": "Login", "token": "null"},
+                    json=payload,
+                    timeout=TIMEOUT,
+                    verify=False if url.startswith("https:") else True,
+                )
+
+                print(f"HTTP status: {response.status_code}")
+                response.raise_for_status()
+
+                result = response.json()
+
+                token = (
+                    result[0]
+                    .get("value", {})
+                    .get("Token", {})
+                    .get("name")
+                )
+
+                if token:
+                    self.token = token
+                    self.api_url = url
+                    print("Login successful.")
+                    return True
+
+                print(json.dumps(result, indent=2))
+
+            except (RequestException, ValueError, IndexError) as exc:
+                print(f"Endpoint failed: {exc}")
+
+        return False
+
+    def command(self, command, channel=None):
+        """Execute one read-only API command."""
+
+        params = {}
+
+        if channel is not None:
+            params["channel"] = channel
+
+        payload = [{
+            "cmd": command,
+            "action": 0,
+            "param": params,
+        }]
+
+        try:
+            response = self.session.post(
+                self.api_url,
+                params={
+                    "cmd": command,
+                    "token": self.token,
+                },
+                json=payload,
+                timeout=TIMEOUT,
+            )
+
+            response.raise_for_status()
+            result = response.json()
+
+            return result
+
+        except (RequestException, ValueError) as exc:
+            return {
+                "error": str(exc),
+                "command": command,
+                "channel": channel,
+            }
+
+    def logout(self):
+        if not self.token:
+            return
+
+        try:
+            self.session.post(
+                self.api_url,
+                params={
+                    "cmd": "Logout",
+                    "token": self.token,
+                },
+                json=[{
+                    "cmd": "Logout",
+                    "action": 0,
+                    "param": {},
+                }],
+                timeout=TIMEOUT,
+            )
+        except RequestException:
+            pass
+
+
+def main():
+
+    print("=" * 65)
+    print("Reolink NVR Channel 9 API Investigation")
+    print("=" * 65)
+
+    username = input("NVR username [admin]: ").strip() or "admin"
+    password = getpass.getpass("NVR password: ")
+
+    api = ReolinkAPI(
+        NVR_HOST,
+        NVR_HTTP_PORT,
+        username,
+        password,
+    )
+
+    if not api.login():
+        print("\nUnable to log in.")
+        print("Check the NVR HTTP port and API access settings.")
+        sys.exit(1)
+
+    results = {
+        "nvr": {
+            "host": NVR_HOST,
+            "http_port": NVR_HTTP_PORT,
+        },
+        "target": {
+            "nvr_channel": CHANNEL,
+            "rtsp_channel": RTSP_CHANNEL,
+        },
+        "commands": {},
+    }
+
+    # General NVR information.
+    general_commands = [
+        "GetDevInfo",
+        "GetAbility",
+        "GetChannelstatus",
+    ]
+
+    # Channel-specific information.
+    channel_commands = [
+        "GetChnTypeInfo",
+        "GetEnc",
+        "GetRtspUrl",
+        "GetZoomFocus",
+        "GetPtzCurPos",
+        "GetPtzPreset",
+        "GetPtzGuard",
+    ]
+
+    try:
+        print("\nQuerying general NVR information...")
+
+        for command in general_commands:
+            print(f"  {command}")
+            results["commands"][command] = api.command(command)
+
+        print(f"\nQuerying channel {CHANNEL} information...")
+
+        for command in channel_commands:
+            print(f"  {command}")
+            results["commands"][command] = api.command(
+                command,
+                channel=CHANNEL,
+            )
+
+    finally:
+        api.logout()
+
+    OUTPUT_FILE.write_text(
+        json.dumps(results, indent=2),
+        encoding="utf-8",
+    )
+
+    print("\n" + "=" * 65)
+    print("CHANNEL 9 SUMMARY")
+    print("=" * 65)
+
+    # Display the NVR's channel status entry for channel 9.
+    status_result = results["commands"].get("GetChannelstatus", [])
+
+    if isinstance(status_result, list):
+        for item in status_result:
+            value = item.get("value", {})
+            for camera in value.get("status", []):
+                if camera.get("channel") == CHANNEL:
+                    print("\nChannel status:")
+                    print(json.dumps(camera, indent=2))
+
+    # Display all channel-specific API responses.
+    for command in channel_commands:
+        print(f"\n--- {command} ---")
+        print(json.dumps(
+            results["commands"].get(command),
+            indent=2,
+        ))
+
+    print("\n" + "=" * 65)
+    print(f"Complete results saved to: {OUTPUT_FILE.resolve()}")
+    print("=" * 65)
+
+
+if __name__ == "__main__":
+    main()
+#
+#
+#
+
