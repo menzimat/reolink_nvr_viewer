@@ -64,6 +64,10 @@ Edit `config.yaml`:
   `https`, or `onvif`; omitted values default to `rtsp`. For the Reolink
   multi-lens camera on channel 9, set `protocol: rtmp` and `streams: [main,
   sub]`: `main` selects its telephoto feed and `sub` its wide angle feed.
+- Set `ptz: true` on a channel entry to enable the shared Pan/Tilt toolbar for
+  that camera. PTZ capability defaults to false. Click a camera pane to select
+  it; direction buttons move the selected PTZ camera briefly and stop
+  automatically. The app initially selects the first configured PTZ channel.
 - `gui.dark_mode`: set to `true` to use the dark application color scheme.
 
 The NVR password is not stored in YAML. On launch, `keepassxc-cli` retrieves
