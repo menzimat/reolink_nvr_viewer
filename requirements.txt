@@ -5,3 +5,4 @@ Pillow>=10.0
 sounddevice>=0.4.6
 numpy>=1.26
 onvif-zeep>=0.2.12
+reolink-aio>=0.21.8

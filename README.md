@@ -15,12 +15,12 @@ subset of channels to be displayed, and persists the window/pane layout.
   the current mode, brightness, schedule, and AI-detection configuration while
   changing only `state`.
 - Two-way audio is **not carried by RTSP**. Reolink talkback uses the
-  proprietary Baichuan media protocol. This app has a push-to-talk adapter that
-  captures microphone PCM and pipes it to the Reolink CLI. The adapter is
-  deliberately disabled by default: install/configure a compatible
-  `reolink-cli`, verify the command syntax for your installed version, then set
-  `audio.enabled: true` and edit `audio.command` in YAML. Do not assume that
-  every camera supports a speaker/talkback; verify the camera's feature set.
+  proprietary Baichuan media protocol. The standalone diagnostic
+  `reolink_viewer.audio_gui` uses the Python `reolink-aio` transport and the
+  reference project's ADPCM/BcMedia framing; it does not use `reolink-cli`.
+  Camera microphone playback is opened separately over RTSP with FFmpeg.
+  Camera support for speaker/talkback varies; verify the selected camera's
+  feature set.
 - This application is an initial implementation and has not been tested
   against the user's physical NVR. Test spotlight and talkback on one channel
   before relying on them.
@@ -83,6 +83,20 @@ source .venv/bin/activate
 python main.py
 ```
 
+Run the temporary audio diagnostic in a second terminal, from this project
+directory and with the same virtual environment. It reads the same `config.yaml`
+and retrieves the password through the configured KeePassXC entry:
+
+```bash
+python -m reolink_viewer.audio_gui
+```
+
+Choose a camera and input/output devices. Hold **Hold to Talk** to send
+microphone audio; release to stop. **Start Camera Audio** plays that selected
+camera's RTSP audio while the viewer can continue showing video. FFmpeg and
+`reolink-aio` are required. The diagnostic currently expects cameras to
+advertise 16 kHz ADPCM talk audio.
+
 ## NVR setup checklist
 
 1. Assign the NVR a stable LAN IP (DHCP reservation recommended).
@@ -111,12 +125,8 @@ python main.py
 - The pane layout uses nested `ttk.Panedwindow` splitters. The current layout
   is row/column based; arbitrary tile spanning and drag-reordering are not
   implemented.
-- The talkback subprocess command is intentionally configurable. CLI command
-  line options and channel-selection syntax may vary between CLI versions.
-  Validate with `reolink-cli --help` and the audio-talk documentation before
-  enabling. The application does not silently claim talkback is working.
-- Audio playback from camera microphones is not yet implemented; this release
-  focuses on video display and outbound push-to-talk.
+- Audio controls are currently provided by the separate diagnostic window;
+  they have not yet been integrated into the main viewer window.
 - `open_timeout_seconds` is retained in configuration for future FFmpeg
   timeout tuning; OpenCV backend timeout behavior varies by build.
 - The current GUI polls frames at 10 Hz. Increase/decrease this in
