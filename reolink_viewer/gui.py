@@ -135,6 +135,11 @@ class CameraPane:
 
     def toggle_spotlight(self):
         enabled = not self.spotlight_on
+        if enabled and not self.channel.get("online", False):
+            messagebox.showinfo(
+                "Camera offline", "Spotlight can only be enabled for an online camera."
+            )
+            return
         self.spotlight_button.state(["disabled"])
         def work():
             try:
@@ -733,6 +738,10 @@ class ViewerApp(tk.Tk):
                 for channel in self.channels
             )
         target = not currently_active
+        channels_to_update = [
+            channel for channel in self.channels
+            if not target or channel.get("online", False)
+        ]
         self._audio_bulk_busy = True
         self.master_speaker_button.state(["disabled"])
         self.master_mic_button.state(["disabled"])
@@ -742,7 +751,7 @@ class ViewerApp(tk.Tk):
 
         def apply_to_channels():
             errors = []
-            for channel in self.channels:
+            for channel in channels_to_update:
                 try:
                     if function == "speaker":
                         self.audio_manager.set_speaker(channel, target)
@@ -776,6 +785,11 @@ class ViewerApp(tk.Tk):
             messagebox.showerror("Audio unavailable", str(self.audio_init_error))
             return
         enabled = not self.audio_manager.talk_enabled(channel["index"])
+        if enabled and not channel.get("online", False):
+            messagebox.showinfo(
+                "Camera offline", "Push-to-talk can only be enabled for an online camera."
+            )
+            return
         try:
             self.audio_manager.set_talk(channel["index"], enabled)
             self._sync_channel_audio_buttons(channel["index"])
@@ -789,6 +803,11 @@ class ViewerApp(tk.Tk):
             messagebox.showerror("Audio unavailable", str(self.audio_init_error))
             return
         enabled = not self.audio_manager.speaker_enabled(channel["index"])
+        if enabled and not channel.get("online", False):
+            messagebox.showinfo(
+                "Camera offline", "Camera audio can only be enabled for an online camera."
+            )
+            return
         try:
             self.audio_manager.set_speaker(channel, enabled)
             self._sync_channel_audio_buttons(channel["index"])
