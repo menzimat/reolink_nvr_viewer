@@ -58,10 +58,18 @@ gui:
 audio:
   # One shared PC microphone capture and output mixer. Device selection uses
   # the PortAudio entries named "default" independently for input and output.
-  sample_rate: 16000
-  blocksize: 320                 # 20 ms microphone capture intervals
-  stream: "sub"                  # RTSP stream used for camera microphone audio
-  master_volume: 1.0
+  sample_rate: 16000              # Host microphone rate used for push-to-talk.
+  blocksize: 320                  # Microphone capture samples per callback (20 ms at 16 kHz).
+  stream: "sub"                   # RTSP stream variant used to receive camera microphone audio.
+  master_volume: 1.0              # Gain applied after the enabled camera streams are mixed.
+  playback_sample_rate: 16000     # Common mono PCM rate used by FFmpeg, mixer, and PC output.
+  playback_frame_ms: 20           # Audio chunk duration; smaller is more responsive, larger reduces scheduling overhead.
+  source_buffer_ms: 10000         # Per-camera RTSP burst queue; 10 s absorbs the bursts seen in diagnostics but may add latency if it fills.
+  mixed_buffer_ms: 1000           # Shared mixer-to-output queue capacity; increase if output underruns are reported.
+  startup_buffer_ms: 500          # Audio buffered per source and at output before playback starts (adds about 0.5 s startup delay).
+  metrics:
+    enabled: true                 # Emit periodic camera audio queue, drop, restart, and output underrun metrics to the terminal.
+    interval_seconds: 5           # Seconds between metric reports while one or more camera speakers are enabled.
   # Per-camera playback volume, keyed by 1-based NVR channel number.
   channels:
     "8":
