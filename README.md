@@ -86,6 +86,14 @@ Spkr adds that camera's microphone audio to the shared PC audio output. The
 mix continues independently of which video panes are visible. FFmpeg and
 `reolink-aio` are required for audio.
 
+Camera playback buffering and diagnostics are configurable under `audio` in
+`config.yaml`. With `audio.metrics.enabled: true`, the terminal periodically
+reports each source's queue depth, frame drops, starvation blocks, FFmpeg
+restarts/read failures, plus mixer overruns and output underflows. Rising
+source starvation suggests RTSP/FFmpeg delivery jitter; rising mixer overruns
+or output underflows points to host-side scheduling or output pressure. Raising
+the buffer settings can smooth jitter, with added playback latency.
+
 ## NVR setup checklist
 
 1. Assign the NVR a stable LAN IP (DHCP reservation recommended).

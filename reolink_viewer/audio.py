@@ -7,6 +7,8 @@ independently by FFmpeg and mixed into one non-blocking host output stream.
 from __future__ import annotations
 
 import asyncio
+import logging
+import math
 import queue
 import shutil
 import struct
@@ -21,6 +23,9 @@ import sounddevice as sd
 
 class UnsupportedTalkConfiguration(RuntimeError):
     """Camera talk settings cannot share the active microphone encoder."""
+
+
+_AUDIO_METRICS_LOG = logging.getLogger("reolink_viewer.audio.metrics")
 
 
 IMA_INDEX = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8]
@@ -166,27 +171,32 @@ async def _send_binary(bc, channel, payload, enc_type):
 
 
 class _CameraAudioSource:
-    """Reconnectable FFmpeg reader producing bounded 20 ms PCM blocks."""
-    FRAME_BYTES = 320 * 2
-
-    def __init__(self, url):
+    """Reconnectable FFmpeg reader producing bounded PCM blocks."""
+    def __init__(self, url, frame_bytes, queue_frames, sample_rate):
         self.url = url
-        self.frames = queue.Queue(maxsize=40)
+        self.frame_bytes = int(frame_bytes)
+        self.sample_rate = int(sample_rate)
+        self.frames = queue.Queue(maxsize=int(queue_frames))
         self.stop_event = threading.Event()
         self.process = None
         self.thread = threading.Thread(target=self._run, daemon=True)
+        self._metrics_lock = threading.Lock()
+        self.frames_read = 0
+        self.queue_drops = 0
+        self.ffmpeg_restarts = 0
+        self.read_failures = 0
 
     def start(self):
         self.thread.start()
 
     def _read_frame(self, stream):
         data = bytearray()
-        while len(data) < self.FRAME_BYTES and not self.stop_event.is_set():
-            chunk = stream.read(self.FRAME_BYTES - len(data))
+        while len(data) < self.frame_bytes and not self.stop_event.is_set():
+            chunk = stream.read(self.frame_bytes - len(data))
             if not chunk:
                 return None
             data.extend(chunk)
-        return bytes(data) if len(data) == self.FRAME_BYTES else None
+        return bytes(data) if len(data) == self.frame_bytes else None
 
     def _run(self):
         ffmpeg = shutil.which('ffmpeg')
@@ -195,19 +205,29 @@ class _CameraAudioSource:
                 self.process = subprocess.Popen(
                     [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error',
                      '-rtsp_transport', 'tcp', '-i', self.url, '-vn', '-ac', '1',
-                     '-ar', '16000', '-f', 's16le', 'pipe:1'],
+                     '-ar', str(self.sample_rate), '-f', 's16le', 'pipe:1'],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
                 )
+                with self._metrics_lock:
+                    self.ffmpeg_restarts += 1
                 while not self.stop_event.is_set() and self.process.poll() is None:
                     frame = self._read_frame(self.process.stdout)
                     if frame is None:
+                        if not self.stop_event.is_set():
+                            with self._metrics_lock:
+                                self.read_failures += 1
                         break
                     try:
                         self.frames.put_nowait(frame)
+                        with self._metrics_lock:
+                            self.frames_read += 1
                     except queue.Full:
                         try:
                             self.frames.get_nowait()
                             self.frames.put_nowait(frame)
+                            with self._metrics_lock:
+                                self.frames_read += 1
+                                self.queue_drops += 1
                         except queue.Empty:
                             pass
             except (OSError, ValueError):
@@ -237,28 +257,75 @@ class _CameraAudioSource:
         if self.thread.is_alive():
             self.thread.join(timeout=2)
 
+    def metrics_snapshot(self):
+        with self._metrics_lock:
+            return {
+                "queued_frames": self.frames.qsize(),
+                "frames_read": self.frames_read,
+                "queue_drops": self.queue_drops,
+                "ffmpeg_restarts": self.ffmpeg_restarts,
+                "read_failures": self.read_failures,
+            }
+
 
 class CameraAudioMixer:
     """Mix independent camera queues into a single non-blocking output."""
-    FRAME_SAMPLES = 320
-    FRAME_SECONDS = 0.02
-
     def __init__(self, cfg, nvr, username, password, stream='sub', master_volume=1.0,
-                 channel_settings=None):
+                 channel_settings=None, sample_rate=16000, frame_ms=20,
+                 source_buffer_ms=10000, mixed_buffer_ms=1000,
+                 startup_buffer_ms=500, metrics_enabled=True,
+                 metrics_interval_seconds=5):
         self.nvr = nvr
         self.username = username
         self.password = password
         self.rtsp_stream = stream
         self.master_volume = float(master_volume)
         self.channel_settings = channel_settings or {}
+        self.sample_rate = int(sample_rate)
+        self.frame_ms = max(1, int(frame_ms))
+        self.frame_samples = max(1, round(self.sample_rate * self.frame_ms / 1000))
+        self.frame_bytes = self.frame_samples * 2
+        self.frame_seconds = self.frame_samples / self.sample_rate
+        self.source_queue_frames = max(2, math.ceil(float(source_buffer_ms) / self.frame_ms))
+        self.mixed_queue_frames = max(2, math.ceil(float(mixed_buffer_ms) / self.frame_ms))
+        self.startup_frames = min(
+            max(1, math.ceil(float(startup_buffer_ms) / self.frame_ms)),
+            self.source_queue_frames,
+            self.mixed_queue_frames,
+        )
+        self.metrics_enabled = bool(metrics_enabled)
+        self.metrics_interval_seconds = max(1, int(metrics_interval_seconds))
         self.sources = {}
+        self.source_primed = set()
         self.lock = threading.RLock()
-        self.mixed = queue.Queue(maxsize=24)
+        self.mixed = queue.Queue(maxsize=self.mixed_queue_frames)
         self.stop_event = threading.Event()
         self.mix_thread = None
+        self.metrics_thread = None
         self.output_stream = None
         self.output_device = self._default_device('output')
         self.cfg = cfg
+        self.source_starvation_frames = {}
+        self.mixed_queue_drops = 0
+        self.mixer_overruns = 0
+        self.output_underflow_events = 0
+        self.output_underflow_frames = 0
+        self.output_device_underflows = 0
+        self._output_started = False
+        self._output_pending = bytearray()
+        self._metrics_previous = {}
+        self._metrics_previous_at = time.monotonic()
+        if self.metrics_enabled:
+            self._configure_metrics_logger()
+
+    @staticmethod
+    def _configure_metrics_logger():
+        if not _AUDIO_METRICS_LOG.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            _AUDIO_METRICS_LOG.addHandler(handler)
+        _AUDIO_METRICS_LOG.setLevel(logging.INFO)
+        _AUDIO_METRICS_LOG.propagate = False
 
     @staticmethod
     def _default_device(direction):
@@ -297,18 +364,32 @@ class CameraAudioMixer:
                     raise RuntimeError('ffmpeg was not found; install FFmpeg to play camera audio.')
                 if self.output_device is None:
                     raise RuntimeError('No default audio output device is available.')
-                source = _CameraAudioSource(self._url(channel))
+                source = _CameraAudioSource(
+                    self._url(channel), self.frame_bytes, self.source_queue_frames,
+                    self.sample_rate,
+                )
                 self.sources[index] = (channel, source)
+                self.source_primed.discard(index)
+                self.source_starvation_frames[index] = 0
+                self._metrics_previous.pop(index, None)
                 if self.output_stream is None:
                     try:
                         self.stop_event.clear()
+                        self._output_started = False
                         self.output_stream = sd.RawOutputStream(
-                            samplerate=16000, blocksize=320, device=self.output_device,
+                            samplerate=self.sample_rate, blocksize=self.frame_samples,
+                            device=self.output_device,
                             channels=1, dtype='int16', callback=self._output_callback,
                         )
                         self.output_stream.start()
                         self.mix_thread = threading.Thread(target=self._mix_loop, daemon=True)
                         self.mix_thread.start()
+                        if self.metrics_enabled:
+                            self._metrics_previous_at = time.monotonic()
+                            self.metrics_thread = threading.Thread(
+                                target=self._metrics_loop, daemon=True
+                            )
+                            self.metrics_thread.start()
                     except Exception:
                         self.sources.pop(index, None)
                         self.output_stream = None
@@ -316,6 +397,7 @@ class CameraAudioMixer:
                 source.start()
             else:
                 _channel, source = self.sources.pop(index)
+                self.source_primed.discard(index)
                 source.stop()
                 if not self.sources:
                     self._stop_output_locked()
@@ -328,15 +410,23 @@ class CameraAudioMixer:
             return 1.0
 
     def _mix_loop(self):
-        deadline = time.monotonic()
+        next_tick = time.monotonic()
         while not self.stop_event.is_set():
             with self.lock:
                 active = list(self.sources.values())
-            total = np.zeros(self.FRAME_SAMPLES, dtype=np.int32)
+            total = np.zeros(self.frame_samples, dtype=np.int32)
             for channel, source in active:
+                index = channel['index']
+                if index not in self.source_primed:
+                    if source.frames.qsize() < self.startup_frames:
+                        continue
+                    self.source_primed.add(index)
                 try:
                     frame = source.frames.get_nowait()
                 except queue.Empty:
+                    self.source_starvation_frames[index] = (
+                        self.source_starvation_frames.get(index, 0) + 1
+                    )
                     continue
                 samples = np.frombuffer(frame, dtype='<i2').astype(np.int32)
                 total += (samples * self._volume(channel)).astype(np.int32)
@@ -347,29 +437,111 @@ class CameraAudioMixer:
                 try:
                     self.mixed.get_nowait()
                     self.mixed.put_nowait(mixed)
+                    self.mixed_queue_drops += 1
                 except queue.Empty:
                     pass
-            deadline += self.FRAME_SECONDS
-            self.stop_event.wait(max(0, deadline - time.monotonic()))
+            next_tick += self.frame_seconds
+            now = time.monotonic()
+            if now > next_tick:
+                self.mixer_overruns += 1
+                next_tick = now
+            self.stop_event.wait(max(0, next_tick - now))
 
     def _output_callback(self, outdata, frames, timing, status):
         need = frames * 2
-        pending = getattr(self, '_output_pending', bytearray())
+        pending = self._output_pending
         while len(pending) < need:
             try:
                 pending.extend(self.mixed.get_nowait())
             except queue.Empty:
                 break
+        target_preroll = self.startup_frames * self.frame_bytes
+        if (not self._output_started
+                and len(pending) + self.mixed.qsize() * self.frame_bytes >= target_preroll):
+            self._output_started = True
+        if not self._output_started:
+            outdata[:] = bytes(need)
+            return
         chunk = pending[:need]
         del pending[:len(chunk)]
-        self._output_pending = pending
+        missing = need - len(chunk)
+        if missing:
+            self.output_underflow_events += 1
+            self.output_underflow_frames += missing // 2
+        if getattr(status, "output_underflow", False):
+            self.output_device_underflows += 1
         outdata[:] = bytes(chunk).ljust(need, b'\0')
+
+    def _metrics_loop(self):
+        while not self.stop_event.wait(self.metrics_interval_seconds):
+            now = time.monotonic()
+            elapsed = max(now - self._metrics_previous_at, 0.001)
+            self._metrics_previous_at = now
+            with self.lock:
+                active = list(self.sources.items())
+            per_camera = []
+            for channel_index, (channel, source) in active:
+                snapshot = source.metrics_snapshot()
+                starvation = self.source_starvation_frames.get(channel_index, 0)
+                previous = self._metrics_previous.get(channel_index, {})
+                frames_read = snapshot['frames_read']
+                queue_drops = snapshot['queue_drops']
+                starvation_blocks = starvation
+                starts = snapshot['ffmpeg_restarts']
+                read_failures = snapshot['read_failures']
+                read_fps = (frames_read - previous.get('frames_read', 0)) / elapsed
+                dropped = queue_drops - previous.get('queue_drops', 0)
+                starved_ms = (
+                    starvation_blocks - previous.get('starvation_blocks', 0)
+                ) * self.frame_ms
+                starts_delta = starts - previous.get('ffmpeg_starts', 0)
+                failures_delta = read_failures - previous.get('read_failures', 0)
+                self._metrics_previous[channel_index] = {
+                    'frames_read': frames_read,
+                    'queue_drops': queue_drops,
+                    'starvation_blocks': starvation_blocks,
+                    'ffmpeg_starts': starts,
+                    'read_failures': read_failures,
+                }
+                per_camera.append(
+                    f"ch{channel['rtsp_channel']} q={snapshot['queued_frames']}/"
+                    f"{self.source_queue_frames} read_fps={read_fps:.1f} "
+                    f"dropped={dropped} starved_ms={starved_ms} "
+                    f"ffmpeg_starts={starts_delta} read_failures={failures_delta}"
+                )
+            previous_mix_drops = getattr(self, '_metrics_previous_mix_drops', 0)
+            previous_mix_overruns = getattr(self, '_metrics_previous_mix_overruns', 0)
+            previous_output_events = getattr(self, '_metrics_previous_output_events', 0)
+            previous_missing_frames = getattr(self, '_metrics_previous_missing_frames', 0)
+            previous_device_underflows = getattr(self, '_metrics_previous_device_underflows', 0)
+            mix_drops = self.mixed_queue_drops - previous_mix_drops
+            mix_overruns = self.mixer_overruns - previous_mix_overruns
+            output_events = self.output_underflow_events - previous_output_events
+            missing_frames = self.output_underflow_frames - previous_missing_frames
+            device_underflows = self.output_device_underflows - previous_device_underflows
+            self._metrics_previous_mix_drops = self.mixed_queue_drops
+            self._metrics_previous_mix_overruns = self.mixer_overruns
+            self._metrics_previous_output_events = self.output_underflow_events
+            self._metrics_previous_missing_frames = self.output_underflow_frames
+            self._metrics_previous_device_underflows = self.output_device_underflows
+            _AUDIO_METRICS_LOG.info(
+                "camera-audio interval=%.1fs sources=%s mix_q=%s/%s mix_dropped=%s "
+                "mix_overruns=%s output_underruns=%s missing_ms=%.1f "
+                "device_underflows=%s",
+                elapsed, "; ".join(per_camera) or "none",
+                self.mixed.qsize(), self.mixed_queue_frames,
+                mix_drops, mix_overruns, output_events,
+                missing_frames * 1000 / self.sample_rate, device_underflows,
+            )
 
     def _stop_output_locked(self):
         self.stop_event.set()
         if self.mix_thread and self.mix_thread.is_alive():
             self.mix_thread.join(timeout=1)
         self.mix_thread = None
+        if self.metrics_thread and self.metrics_thread.is_alive():
+            self.metrics_thread.join(timeout=1)
+        self.metrics_thread = None
         if self.output_stream is not None:
             try:
                 self.output_stream.stop()
@@ -378,6 +550,7 @@ class CameraAudioMixer:
                 pass
             self.output_stream = None
         self._output_pending = bytearray()
+        self._output_started = False
         while not self.mixed.empty():
             try:
                 self.mixed.get_nowait()
@@ -635,6 +808,7 @@ class AudioController:
     """Application-facing audio state and lifecycle coordinator."""
     def __init__(self, cfg, nvr, username, password, on_talk_error=None):
         audio = cfg.get('audio', {})
+        metrics = audio.get('metrics', {}) or {}
         self.talk = TalkbackFanout(
             nvr, username, password,
             input_rate=audio.get('sample_rate', 16000),
@@ -646,6 +820,13 @@ class AudioController:
             stream=audio.get('stream', cfg.get('video', {}).get('stream', 'sub')),
             master_volume=audio.get('master_volume', 1.0),
             channel_settings=audio.get('channels', {}),
+            sample_rate=audio.get('playback_sample_rate', 16000),
+            frame_ms=audio.get('playback_frame_ms', 20),
+            source_buffer_ms=audio.get('source_buffer_ms', 10000),
+            mixed_buffer_ms=audio.get('mixed_buffer_ms', 1000),
+            startup_buffer_ms=audio.get('startup_buffer_ms', 500),
+            metrics_enabled=metrics.get('enabled', True),
+            metrics_interval_seconds=metrics.get('interval_seconds', 5),
         )
 
     def talk_enabled(self, channel_index):
