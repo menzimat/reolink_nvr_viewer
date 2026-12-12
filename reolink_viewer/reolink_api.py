@@ -6,6 +6,7 @@ module are zero-based (the convention used in CGI command payloads).
 """
 import requests
 from requests.auth import HTTPDigestAuth
+import threading
 
 class ReolinkAPIError(RuntimeError):
     pass
@@ -23,10 +24,11 @@ class ReolinkAPI:
         self.session.auth = HTTPDigestAuth(username, password)
         self.session.verify = verify_tls
         self.token = None
+        self._request_lock = threading.RLock()
 
-    def _post(self, command, payload):
+    def _request(self, command, payload, include_token=True):
         url = f"{self.base}/api.cgi?cmd={command}"
-        if self.token:
+        if include_token and self.token:
             url += f"&token={self.token}"
         try:
             response = self.session.post(
@@ -38,36 +40,70 @@ class ReolinkAPI:
             raise ReolinkAPIError(f"{command} request failed: {exc}") from exc
         if not isinstance(data, list) or not data:
             raise ReolinkAPIError(f"Unexpected response to {command}: {data!r}")
-        item = data[0]
+        return data[0]
+
+    @staticmethod
+    def _requires_login(item):
+        error = item.get("error", {}) if isinstance(item, dict) else {}
+        if not isinstance(error, dict):
+            return False
+        detail = str(error.get("detail", "")).strip().lower()
+        rsp_code = error.get("rspCode")
+        return rsp_code in (-6, "-6") or detail == "please login first"
+
+    @staticmethod
+    def _check_result(command, item):
         if item.get("code", 0) not in (0, "0"):
             raise ReolinkAPIError(
                 f"{command} failed (code {item.get('code')}): {item}"
             )
         return item
 
-    def login(self):
+    def _post(self, command, payload, *, include_token=True, retry_login=True):
+        # The requests.Session and NVR token are shared by GUI worker threads.
+        # Serialize use so simultaneous channel lookups cannot race a refresh.
+        with self._request_lock:
+            item = self._request(command, payload, include_token=include_token)
+            if (retry_login and command not in ("Login", "Logout")
+                    and self._requires_login(item)):
+                self.token = None
+                self._login_locked()
+                item = self._request(command, payload, include_token=True)
+            return self._check_result(command, item)
+
+    def _login_locked(self):
         payload = [{
             "cmd": "Login", "action": 0,
             "param": {"User": {
                 "userName": self.username, "password": self.password
             }}
         }]
-        item = self._post("Login", payload)
+        item = self._post("Login", payload, include_token=False, retry_login=False)
         self.token = item.get("value", {}).get("Token", {}).get("name")
         if not self.token:
             raise ReolinkAPIError("Login response did not contain an API token.")
 
-    def logout(self):
-        if not self.token:
-            return
-        try:
-            self._post("Logout", [{"cmd": "Logout", "action": 0, "param": {}}])
-        finally:
+    def login(self):
+        with self._request_lock:
             self.token = None
+            self._login_locked()
+
+    def logout(self):
+        with self._request_lock:
+            if not self.token:
+                return
+            try:
+                self._post(
+                    "Logout", [{"cmd": "Logout", "action": 0, "param": {}}],
+                    retry_login=False,
+                )
+            finally:
+                self.token = None
 
     def _ensure_login(self):
-        if not self.token:
-            self.login()
+        with self._request_lock:
+            if not self.token:
+                self._login_locked()
 
     def get_channels(self):
         self._ensure_login()
