@@ -15,12 +15,9 @@ subset of channels to be displayed, and persists the window/pane layout.
   the current mode, brightness, schedule, and AI-detection configuration while
   changing only `state`.
 - Two-way audio is **not carried by RTSP**. Reolink talkback uses the
-  proprietary Baichuan media protocol. This app has a push-to-talk adapter that
-  captures microphone PCM and pipes it to the Reolink CLI. The adapter is
-  deliberately disabled by default: install/configure a compatible
-  `reolink-cli`, verify the command syntax for your installed version, then set
-  `audio.enabled: true` and edit `audio.command` in YAML. Do not assume that
-  every camera supports a speaker/talkback; verify the camera's feature set.
+  proprietary Baichuan media protocol. The viewer uses Python `reolink-aio`
+  transport and ADPCM/BcMedia framing for talkback, with FFmpeg decoding
+  camera microphone audio from RTSP. Camera support varies by model.
 - This application is an initial implementation and has not been tested
   against the user's physical NVR. Test spotlight and talkback on one channel
   before relying on them.
@@ -83,6 +80,12 @@ source .venv/bin/activate
 python main.py
 ```
 
+The camera panels include **Mic OFF/ON** and **Spkr OFF/ON** toggles. Mic
+captures the host microphone once and sends it to every camera with Mic ON.
+Spkr adds that camera's microphone audio to the shared PC audio output. The
+mix continues independently of which video panes are visible. FFmpeg and
+`reolink-aio` are required for audio.
+
 ## NVR setup checklist
 
 1. Assign the NVR a stable LAN IP (DHCP reservation recommended).
@@ -100,7 +103,13 @@ python main.py
 - `Layout` menu: choose 1–4 columns or save immediately.
 - Each camera pane has a Spotlight button that shows its confirmed ON/OFF state;
   the button is yellow when ON.
-- If audio is enabled, hold `Hold to Talk` while speaking; release to stop.
+- `Mic ON` sends host microphone audio to that camera. `Spkr ON` adds that
+  camera's microphone to the shared host playback mix. Enabled controls are
+  green; each camera's audio state is independent of video pane visibility.
+- `Master Spkr` and `Master Mic` sit beside the PTZ controls. Each is green
+  while any channel has that audio function active. Clicking a green master
+  button turns that function off across channels; clicking an unlit one turns
+  it on across channels.
 - Drag the splitters between panes to resize them horizontally and vertically.
   Pane dimensions, row/column ordering, visible channels, and main-window geometry are saved to
   `~/.config/reolink-nvr-viewer/layout.json`. Each channel/stream pane is saved
@@ -111,12 +120,8 @@ python main.py
 - The pane layout uses nested `ttk.Panedwindow` splitters. The current layout
   is row/column based; arbitrary tile spanning and drag-reordering are not
   implemented.
-- The talkback subprocess command is intentionally configurable. CLI command
-  line options and channel-selection syntax may vary between CLI versions.
-  Validate with `reolink-cli --help` and the audio-talk documentation before
-  enabling. The application does not silently claim talkback is working.
-- Audio playback from camera microphones is not yet implemented; this release
-  focuses on video display and outbound push-to-talk.
+- Simultaneous push-to-talk cameras must advertise the same 16 kHz ADPCM
+  encoder profile so the shared microphone encoding can be fanned out safely.
 - `open_timeout_seconds` is retained in configuration for future FFmpeg
   timeout tuning; OpenCV backend timeout behavior varies by build.
 - The current GUI polls frames at 10 Hz. Increase/decrease this in

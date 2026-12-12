@@ -47,28 +47,13 @@ gui:
     "2": "Driveway"
 
 audio:
-  # Two-way talk uses Reolink's proprietary Baichuan talkback protocol,
-  # not RTSP. This app delegates the protocol session to reolink-cli.
-  # Install/configure the CLI and verify its exact device syntax for your
-  # installed version. Leave enabled false until tested with your NVR.
-  enabled: false
-  executable: "reolink-cli"
-  # The CLI's registered device/profile must already have NVR credentials.
-  # {channel} is zero-based, as required by the CLI's channel selector.
-  # Example syntax is based on the Reolink CLI documentation:
-  # ["reolink-cli", "--device", "my-nvr", "--channel", "{channel}",
-  #  "audio", "talk", "--stdin", "--sample-rate", "16000"]
-  command:
-    - "reolink-cli"
-    - "--device"
-    - "my-nvr"
-    - "--channel"
-    - "{channel}"
-    - "audio"
-    - "talk"
-    - "--stdin"
-    - "--sample-rate"
-    - "16000"
+  # One shared PC microphone capture and output mixer. Device selection uses
+  # the PortAudio entries named "default" independently for input and output.
   sample_rate: 16000
-  channels: 1
-  blocksize: 320
+  blocksize: 320                 # 20 ms microphone capture intervals
+  stream: "sub"                  # RTSP stream used for camera microphone audio
+  master_volume: 1.0
+  # Optional per-camera volume keyed by 1-based NVR channel number.
+  # Cameras without an entry use volume 1.0.
+  channels:
+    # "8": {volume: 1.0}
