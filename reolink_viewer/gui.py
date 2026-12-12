@@ -11,7 +11,7 @@ import cv2
 from PIL import Image, ImageTk
 from .video import CameraStream
 from .layout import LayoutStore
-from .talkback import Talkback
+from .audio import AudioController
 
 class CameraPane:
     def __init__(self, app, channel, stream_type, saved=None, parent=None):
@@ -28,10 +28,11 @@ class CameraPane:
         self.frame.bind("<Button-1>", lambda _event, key=self.key: app.select_pane(key))
         self.title = ttk.Frame(self.frame)
         self.title.pack(fill="x")
-        name = f"{app.channel_label(channel)} ({stream_type})"
-        self.name_label = ttk.Label(self.title, text=name, font=("", 10, "bold"))
-        self.name_label.pack(side="left", padx=4)
-        self.name_label.bind("<Button-1>", lambda _event, key=self.key: app.select_pane(key))
+        self.stream_label = ttk.Label(
+            self.title, text="(M)" if stream_type == "main" else "(S)",
+            font=("", 10, "bold")
+        )
+        self.stream_label.pack(side="left", padx=(4, 1))
         self.channel_choices = {
             f"{item['rtsp_channel']:02d} - {app.channel_label(item)}": item["index"]
             for item in app.channels if self.stream_type in app.channel_streams(item)
@@ -52,12 +53,14 @@ class CameraPane:
         )
         self.spotlight_button.state(["disabled"])
         self.spotlight_button.pack(side="right")
-        if app.audio_enabled:
-            self.talk_button = ttk.Button(self.title, text="Hold to Talk")
-            self.talk_button.pack(side="right", padx=3)
-            self.talk_button.bind("<ButtonPress-1>", self.talk_start)
-            self.talk_button.bind("<ButtonRelease-1>", self.talk_stop)
-            self.talk_button.bind("<Leave>", self.talk_stop)
+        self.mic_button = ttk.Button(
+            self.title, text="Mic OFF", command=self.toggle_talk
+        )
+        self.mic_button.pack(side="right", padx=2)
+        self.speaker_button = ttk.Button(
+            self.title, text="Spkr OFF", command=self.toggle_speaker
+        )
+        self.speaker_button.pack(side="right", padx=2)
         self.image_label = ttk.Label(self.frame, anchor="center", text="Connecting…")
         self.image_label.pack(fill="both", expand=True)
         self.image_label.bind("<Button-1>", lambda _event, key=self.key: app.select_pane(key))
@@ -71,7 +74,7 @@ class CameraPane:
         )
         self.stream.start()
         self.spotlight_on = False
-        self.talkback = None
+        self._sync_audio_buttons()
         threading.Thread(target=self._load_spotlight_state, daemon=True).start()
 
     def _select_channel(self, _event=None):
@@ -85,11 +88,8 @@ class CameraPane:
 
     def set_channel(self, channel):
         """Replace this pane's stream and controls without disturbing other panes."""
-        if self.talkback:
-            self.talk_stop()
         self.stream.stop()
         self.channel = channel
-        self.name_label.config(text=f"{self.app.channel_label(channel)} ({self.stream_type})")
         self.channel_choice.set(self.app.channel_choice_label(channel))
         self.status_label.config(text="Starting")
         self.image_label.configure(image="", text="Connecting…")
@@ -97,6 +97,7 @@ class CameraPane:
         self.spotlight_button.config(text="Spotlight OFF", style="TButton")
         self.spotlight_button.state(["disabled"])
         self.spotlight_on = False
+        self._sync_audio_buttons()
         self.stream = CameraStream(
             channel, self.app.host, self.app.rtsp_port,
             self.app.username, self.app.password,
@@ -109,6 +110,25 @@ class CameraPane:
         self.stream.start()
         threading.Thread(target=self._load_spotlight_state, daemon=True).start()
         self.app._update_ptz_controls()
+
+    def _sync_audio_buttons(self):
+        index = self.channel["index"]
+        mic_on = self.app.audio_manager is not None and self.app.audio_manager.talk_enabled(index)
+        speaker_on = self.app.audio_manager is not None and self.app.audio_manager.speaker_enabled(index)
+        self.mic_button.config(
+            text="Mic ON" if mic_on else "Mic OFF",
+            style="MicOn.TButton" if mic_on else "TButton",
+        )
+        self.speaker_button.config(
+            text="Spkr ON" if speaker_on else "Spkr OFF",
+            style="SpeakerOn.TButton" if speaker_on else "TButton",
+        )
+
+    def toggle_talk(self):
+        self.app.toggle_talk(self.channel)
+
+    def toggle_speaker(self):
+        self.app.toggle_speaker(self.channel)
 
     def place(self, row, column):
         self.frame.grid(row=row, column=column, sticky="nsew", padx=3, pady=3)
@@ -151,29 +171,10 @@ class CameraPane:
         self.spotlight_button.state(["!disabled"])
         messagebox.showerror("Spotlight error", str(exc))
 
-    def talk_start(self, _event=None):
-        try:
-            self.talkback = Talkback(
-                self.app.audio_cfg["command"], self.channel["index"],
-                self.app.audio_cfg.get("sample_rate", 16000),
-                self.app.audio_cfg.get("channels", 1),
-                self.app.audio_cfg.get("blocksize", 320)
-            )
-            self.talkback.start()
-            self.status_label.config(text="TALKING — release to stop")
-        except Exception as exc:
-            self.talkback = None
-            messagebox.showerror("Talkback error", str(exc))
-
-    def talk_stop(self, _event=None):
-        if self.talkback:
-            self.talkback.stop()
-            self.talkback = None
-            self.status_label.config(text=self.stream.status)
-
     def update(self):
         frame = self.stream.get_frame()
-        self.status_label.config(text=self.stream.status)
+        stream_status = self.stream.status
+        self.status_label.config(text="" if stream_status == "Live" else stream_status)
         if frame is not None:
             try:
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -196,7 +197,6 @@ class CameraPane:
         }
 
     def close(self):
-        self.talk_stop()
         self.stream.stop()
         self.frame.destroy()
 
@@ -210,7 +210,16 @@ class ViewerApp(tk.Tk):
         self.rtsp_port = cfg["nvr"].get("rtsp_port", 554)
         self.video_cfg = cfg.get("video", {})
         self.audio_cfg = cfg.get("audio", {})
-        self.audio_enabled = bool(self.audio_cfg.get("enabled", False))
+        try:
+            self.audio_manager = AudioController(
+                cfg, cfg["nvr"], username, password,
+                on_talk_error=self._talk_error,
+            )
+        except Exception as exc:
+            # Missing audio hardware must not prevent the video viewer from
+            # starting; explain the problem if the user presses an audio button.
+            self.audio_manager = None
+            self.audio_init_error = exc
         gui = cfg.get("gui", {})
         excluded = {int(n) for n in gui.get("excluded_channels", [])}
         self.channels = [c for c in channels if c["rtsp_channel"] not in excluded]
@@ -300,8 +309,10 @@ class ViewerApp(tk.Tk):
         self.pane_rows = []
         self.status = ttk.Label(self, text=f"Found {len(self.channels)} available NVR channels")
         self.status.pack(fill="x", side="bottom")
+        self._audio_bulk_busy = False
         self._rebuild_panes()
         self._update_ptz_controls()
+        self._sync_master_audio_buttons()
         self.after(100, self._refresh)
 
     def _configure_theme(self):
@@ -317,6 +328,10 @@ class ViewerApp(tk.Tk):
             "SpotlightOn.TButton", background="#ffd54f", foreground="#202124"
         )
         style.map("SpotlightOn.TButton", background=[("active", "#ffca28")])
+        style.configure("MicOn.TButton", background="#2e7d32", foreground="white")
+        style.map("MicOn.TButton", background=[("active", "#256628")])
+        style.configure("SpeakerOn.TButton", background="#2e7d32", foreground="white")
+        style.map("SpeakerOn.TButton", background=[("active", "#256628")])
         if not self.dark_mode:
             return
         palette = {
@@ -419,6 +434,14 @@ class ViewerApp(tk.Tk):
             toolbar, text="Stop", width=5, command=self._stop_ptz
         )
         self.ptz_stop_button.pack(side="left", padx=(3, 0))
+        self.master_speaker_button = ttk.Button(
+            toolbar, text="Master Spkr", command=lambda: self._toggle_all_audio("speaker")
+        )
+        self.master_speaker_button.pack(side="left", padx=(10, 2))
+        self.master_mic_button = ttk.Button(
+            toolbar, text="Master Mic", command=lambda: self._toggle_all_audio("mic")
+        )
+        self.master_mic_button.pack(side="left", padx=2)
 
     def select_pane(self, key):
         if key not in self.panes:
@@ -663,7 +686,127 @@ class ViewerApp(tk.Tk):
     def _refresh(self):
         for pane in list(self.panes.values()):
             pane.update()
+        self._sync_master_audio_buttons()
         self.after(100, self._refresh)
+
+    def _sync_channel_audio_buttons(self, channel_index):
+        for pane in self.panes.values():
+            if pane.channel["index"] == channel_index:
+                pane._sync_audio_buttons()
+        self._sync_master_audio_buttons()
+
+    def _sync_master_audio_buttons(self):
+        if self._audio_bulk_busy or not hasattr(self, "master_speaker_button"):
+            return
+        if self.audio_manager is None:
+            speaker_active = mic_active = False
+        else:
+            speaker_active = any(
+                self.audio_manager.speaker_enabled(channel["index"])
+                for channel in self.channels
+            )
+            mic_active = any(
+                self.audio_manager.talk_enabled(channel["index"])
+                for channel in self.channels
+            )
+        self.master_speaker_button.config(
+            style="SpeakerOn.TButton" if speaker_active else "TButton"
+        )
+        self.master_mic_button.config(
+            style="MicOn.TButton" if mic_active else "TButton"
+        )
+
+    def _toggle_all_audio(self, function):
+        if self.audio_manager is None:
+            messagebox.showerror("Audio unavailable", str(self.audio_init_error))
+            return
+        if self._audio_bulk_busy:
+            return
+        if function == "speaker":
+            currently_active = any(
+                self.audio_manager.speaker_enabled(channel["index"])
+                for channel in self.channels
+            )
+        else:
+            currently_active = any(
+                self.audio_manager.talk_enabled(channel["index"])
+                for channel in self.channels
+            )
+        target = not currently_active
+        self._audio_bulk_busy = True
+        self.master_speaker_button.state(["disabled"])
+        self.master_mic_button.state(["disabled"])
+        for pane in self.panes.values():
+            pane.speaker_button.state(["disabled"])
+            pane.mic_button.state(["disabled"])
+
+        def apply_to_channels():
+            errors = []
+            for channel in self.channels:
+                try:
+                    if function == "speaker":
+                        self.audio_manager.set_speaker(channel, target)
+                    else:
+                        self.audio_manager.set_talk(channel["index"], target)
+                except Exception as exc:
+                    errors.append(f"Channel {channel['rtsp_channel']}: {exc}")
+            try:
+                self.after(0, lambda: self._finish_master_audio_change(errors))
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=apply_to_channels, daemon=True).start()
+
+    def _finish_master_audio_change(self, errors):
+        self._audio_bulk_busy = False
+        self.master_speaker_button.state(["!disabled"])
+        self.master_mic_button.state(["!disabled"])
+        for pane in self.panes.values():
+            pane.mic_button.state(["!disabled"])
+            pane.speaker_button.state(["!disabled"])
+            pane._sync_audio_buttons()
+        self._sync_master_audio_buttons()
+        if errors:
+            messagebox.showerror("Audio control errors", "\n".join(errors))
+
+    def toggle_talk(self, channel):
+        if self._audio_bulk_busy:
+            return
+        if self.audio_manager is None:
+            messagebox.showerror("Audio unavailable", str(self.audio_init_error))
+            return
+        enabled = not self.audio_manager.talk_enabled(channel["index"])
+        try:
+            self.audio_manager.set_talk(channel["index"], enabled)
+            self._sync_channel_audio_buttons(channel["index"])
+        except Exception as exc:
+            messagebox.showerror("Push-to-talk error", str(exc))
+
+    def toggle_speaker(self, channel):
+        if self._audio_bulk_busy:
+            return
+        if self.audio_manager is None:
+            messagebox.showerror("Audio unavailable", str(self.audio_init_error))
+            return
+        enabled = not self.audio_manager.speaker_enabled(channel["index"])
+        try:
+            self.audio_manager.set_speaker(channel, enabled)
+            self._sync_channel_audio_buttons(channel["index"])
+        except Exception as exc:
+            messagebox.showerror("Camera audio error", str(exc))
+
+    def _talk_error(self, channel_index, error, disable=False):
+        try:
+            def report():
+                if disable and self.audio_manager is not None:
+                    self.audio_manager.set_talk(channel_index, False)
+                    self._sync_channel_audio_buttons(channel_index)
+                messagebox.showerror(
+                    "Push-to-talk error", f"Channel {channel_index + 1}: {error}"
+                )
+            self.after(0, report)
+        except tk.TclError:
+            pass
 
     def save_layout(self):
         panes = {}
@@ -707,6 +850,8 @@ class ViewerApp(tk.Tk):
             except Exception:
                 pass
         self.save_layout()
+        if self.audio_manager is not None:
+            self.audio_manager.close()
         for pane in list(self.panes.values()):
             pane.close()
         try:

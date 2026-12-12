@@ -15,12 +15,9 @@ subset of channels to be displayed, and persists the window/pane layout.
   the current mode, brightness, schedule, and AI-detection configuration while
   changing only `state`.
 - Two-way audio is **not carried by RTSP**. Reolink talkback uses the
-  proprietary Baichuan media protocol. The standalone diagnostic
-  `reolink_viewer.audio_gui` uses the Python `reolink-aio` transport and the
-  reference project's ADPCM/BcMedia framing; it does not use `reolink-cli`.
-  Camera microphone playback is opened separately over RTSP with FFmpeg.
-  Camera support for speaker/talkback varies; verify the selected camera's
-  feature set.
+  proprietary Baichuan media protocol. The viewer uses Python `reolink-aio`
+  transport and ADPCM/BcMedia framing for talkback, with FFmpeg decoding
+  camera microphone audio from RTSP. Camera support varies by model.
 - This application is an initial implementation and has not been tested
   against the user's physical NVR. Test spotlight and talkback on one channel
   before relying on them.
@@ -83,19 +80,11 @@ source .venv/bin/activate
 python main.py
 ```
 
-Run the temporary audio diagnostic in a second terminal, from this project
-directory and with the same virtual environment. It reads the same `config.yaml`
-and retrieves the password through the configured KeePassXC entry:
-
-```bash
-python -m reolink_viewer.audio_gui
-```
-
-Choose a camera and input/output devices. Hold **Hold to Talk** to send
-microphone audio; release to stop. **Start Camera Audio** plays that selected
-camera's RTSP audio while the viewer can continue showing video. FFmpeg and
-`reolink-aio` are required. The diagnostic currently expects cameras to
-advertise 16 kHz ADPCM talk audio.
+The camera panels include **Mic OFF/ON** and **Spkr OFF/ON** toggles. Mic
+captures the host microphone once and sends it to every camera with Mic ON.
+Spkr adds that camera's microphone audio to the shared PC audio output. The
+mix continues independently of which video panes are visible. FFmpeg and
+`reolink-aio` are required for audio.
 
 ## NVR setup checklist
 
@@ -114,7 +103,13 @@ advertise 16 kHz ADPCM talk audio.
 - `Layout` menu: choose 1–4 columns or save immediately.
 - Each camera pane has a Spotlight button that shows its confirmed ON/OFF state;
   the button is yellow when ON.
-- If audio is enabled, hold `Hold to Talk` while speaking; release to stop.
+- `Mic ON` sends host microphone audio to that camera. `Spkr ON` adds that
+  camera's microphone to the shared host playback mix. Enabled controls are
+  green; each camera's audio state is independent of video pane visibility.
+- `Master Spkr` and `Master Mic` sit beside the PTZ controls. Each is green
+  while any channel has that audio function active. Clicking a green master
+  button turns that function off across channels; clicking an unlit one turns
+  it on across channels.
 - Drag the splitters between panes to resize them horizontally and vertically.
   Pane dimensions, row/column ordering, visible channels, and main-window geometry are saved to
   `~/.config/reolink-nvr-viewer/layout.json`. Each channel/stream pane is saved
@@ -125,8 +120,8 @@ advertise 16 kHz ADPCM talk audio.
 - The pane layout uses nested `ttk.Panedwindow` splitters. The current layout
   is row/column based; arbitrary tile spanning and drag-reordering are not
   implemented.
-- Audio controls are currently provided by the separate diagnostic window;
-  they have not yet been integrated into the main viewer window.
+- Simultaneous push-to-talk cameras must advertise the same 16 kHz ADPCM
+  encoder profile so the shared microphone encoding can be fanned out safely.
 - `open_timeout_seconds` is retained in configuration for future FFmpeg
   timeout tuning; OpenCV backend timeout behavior varies by build.
 - The current GUI polls frames at 10 Hz. Increase/decrease this in
